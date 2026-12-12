@@ -1,0 +1,40 @@
+namespace State;
+
+import Std.Json;
+import Std.Sh;
+
+##
+ * State — zapis wyniku ostatniego uruchomienia (/var/lib/zenit-updater/last-run.json; katalog można zmienić
+ * zmienną ZU_STATE_DIR) oraz jego wypisanie dla polecenia `zenit-updater status`.
+##
+
+func stateDir() {
+    $d = System.env("ZU_STATE_DIR");
+    return ($d === null || $d === "") ? "/var/lib/zenit-updater" : $d;
+}
+
+func stateFile() { return stateDir() . "/last-run.json"; }
+
+func save($rec) {
+    Sh.mkdirp(stateDir());
+    Sh.write(stateFile(), Json.encodePretty($rec) . "\n");
+    return null;
+}
+
+func load() {
+    if (!Sh.isFile(stateFile())) { return null; }
+    try { return Json.decode(File.read(stateFile())); }
+    catch (Exception $e) { return null; }
+}
+
+func render($rec) {
+    $lines = [];
+    $lines[] = "Ostatnie uruchomienie: " . $rec["started"] . " → " . $rec["finished"];
+    $lines[] = "System:                " . $rec["system"];
+    $lines[] = "Kod wyjścia:           " . $rec["exit"];
+    $lines[] = "Wymagany restart:      " . ($rec["reboot"] ? "tak" : "nie");
+    foreach ($rec["results"] as $r) {
+        $lines[] = "  " . pad_right($r["name"], 8) . " " . pad_right($r["status"], 8) . " " . $r["detail"];
+    }
+    return join($lines, "\n");
+}
