@@ -1,0 +1,109 @@
+namespace Config;
+
+import Std.Toml;
+import Std.Sh;
+
+##
+ * Config — konfiguracja aktualizatora (TOML).
+ * Kolejność: wartości domyślne < /etc/zenit-updater/config.toml < /etc/zenit-updater/config.d/*.toml (alfabetycznie).
+ * Opis wszystkich kluczy: data/config.toml (instalowany jako /etc/zenit-updater/config.toml).
+##
+
+func defaultPath() { return "/etc/zenit-updater/config.toml"; }
+
+func defaults() {
+    return [
+        "general" => [
+            "reboot" => "notify",
+            "reboot_delay_minutes" => 5,
+            "boot_delay" => 30,
+            "network_timeout" => 180,
+            "network_hosts" => ["download.opensuse.org", "dl.flathub.org"],
+            "log_file" => "/var/log/zenit-updater.log"
+        ],
+        "system" => [
+            "enabled" => true,
+            "mode" => "auto"
+        ],
+        "zypper" => [
+            "mode" => "auto",
+            "allow_vendor_change" => false,
+            "auto_agree_licenses" => true,
+            "lock_retries" => 20
+        ],
+        "immutable" => [
+            "mode" => "auto",
+            "cleanup" => true
+        ],
+        "flatpak" => [
+            "enabled" => true,
+            "remove_unused" => true,
+            "user_installs" => false
+        ],
+        "snap" => [
+            "enabled" => true
+        ]
+    ];
+}
+
+##
+ * Dwupoziomowe scalenie: sekcje [tabele] są łączone kluczami, pozostałe wartości (też listy) nadpisywane.
+##
+func merge($base, $over) {
+    foreach ($over as $sec => $vals) {
+        if (is_array($vals) && has_key($base, $sec) && is_array($base[$sec])) {
+            foreach ($vals as $k => $v) { $base[$sec][$k] = $v; }
+        } else {
+            $base[$sec] = $vals;
+        }
+    }
+    return $base;
+}
+
+func parseFile($path) {
+    try {
+        return Toml.decode(File.read($path));
+    } catch (Exception $e) {
+        throw new Exception($path . ": " . $e->getMessage());
+    }
+}
+
+func oneOf($cfg, $sec, $key, $allowed) {
+    $v = $cfg[$sec][$key];
+    if (!in_array($v, $allowed)) {
+        throw new Exception("konfiguracja: [" . $sec . "] " . $key . " = \"" . strval($v) . "\" — dozwolone: " . join($allowed, ", "));
+    }
+    return null;
+}
+
+func validate($cfg) {
+    oneOf($cfg, "general", "reboot", ["none", "notify", "auto"]);
+    oneOf($cfg, "system", "mode", ["auto", "classic", "immutable"]);
+    oneOf($cfg, "zypper", "mode", ["auto", "dup", "patch", "update"]);
+    oneOf($cfg, "immutable", "mode", ["auto", "dup", "up", "patch"]);
+    if (!is_array($cfg["general"]["network_hosts"])) {
+        throw new Exception("konfiguracja: [general] network_hosts musi być listą nazw hostów");
+    }
+    return null;
+}
+
+##
+ * Wczytuje konfigurację. $path = null => /etc/zenit-updater/config.toml (brak pliku jest dozwolony) i katalog config.d;
+ * jawnie podana ścieżka musi istnieć.
+##
+func load($path = null) {
+    $cfg = defaults();
+    $p = $path === null ? defaultPath() : $path;
+    if (Sh.isFile($p)) {
+        $cfg = merge($cfg, parseFile($p));
+    } else if ($path !== null) {
+        throw new Exception("brak pliku konfiguracji: " . $path);
+    }
+    if ($path === null) {
+        foreach (sort(Sh.glob(Sh.dirname($p) . "/config.d/*.toml")) as $f) {
+            $cfg = merge($cfg, parseFile($f));
+        }
+    }
+    validate($cfg);
+    return $cfg;
+}
