@@ -1,0 +1,60 @@
+namespace Snap;
+
+import Std.Sh;
+import Std.Os;
+import Workspace.Report;
+
+##
+ * Snap — odświeżanie pakietów snap (snap refresh). Pomijane, gdy snap nie jest zainstalowany albo demon snapd nie działa.
+##
+
+func available() { return Os.which("snap") !== null; }
+
+func result($status, $detail, $changed = false) {
+    return ["name" => "snap", "status" => $status, "changed" => $changed, "reboot" => false, "detail" => $detail];
+}
+
+func daemonActive() {
+    return Sh.svcIsActive("snapd.socket") || Sh.svcIsActive("snapd.service");
+}
+
+##
+ * Czeka (do 60 s) aż snapd zakończy wstępne przygotowanie (seeding) — ważne przy pierwszym starcie.
+##
+func waitSeeded() {
+    if (Os.which("timeout") === null) { return null; }
+    Os.run("timeout", ["60", "snap", "wait", "system", "seed.loaded"]);
+    return null;
+}
+
+##
+ * Liczba oczekujących odświeżeń z `snap refresh --list` (pierwsza linia to nagłówek); -1 = nie udało się sprawdzić.
+##
+func pendingCount() {
+    $r = Sh.run("snap", ["refresh", "--list"]);
+    if ($r["status"] !== 0) { return -1; }
+    $n = 0;
+    foreach (Sh.textLines($r["stdout"]) as $l) { if (trim($l) !== "") { $n++; } }
+    return $n > 0 ? $n - 1 : 0;
+}
+
+func update($cfg, $dry) {
+    if (!available()) { return result("skipped", "snap nie jest zainstalowany"); }
+    if (!daemonActive()) { return result("skipped", "demon snapd nie działa"); }
+    waitSeeded();
+    $n = pendingCount();
+    if ($dry) {
+        if ($n < 0) { return result("dry", "nie udało się sprawdzić aktualizacji"); }
+        return result("dry", $n . " aktualizacji", $n > 0);
+    }
+    if ($n === 0) {
+        Report.info("Snap: brak aktualizacji");
+        return result("ok", "pakiety aktualne");
+    }
+    Report.step("Snap: snap refresh");
+    $r = Sh.run("snap", ["refresh"]);
+    Report.block($r["stdout"]);
+    if (trim($r["stderr"]) !== "") { Report.block($r["stderr"]); }
+    if ($r["status"] !== 0) { return result("failed", "snap refresh: kod wyjścia " . $r["status"]); }
+    return result("ok", "odświeżono", true);
+}
