@@ -1,0 +1,190 @@
+namespace Zypper;
+
+import Std.Suse;
+import Std.Sh;
+import Std.Os;
+import Workspace.Report;
+
+##
+ * Zypper — aktualizacja systemu openSUSE.
+ *   klasyczny : zypper refresh + dist-upgrade (rolling) albo patch + update (Leap/SLE); `[zypper] mode` wymusza wariant
+ *   immutable : transactional-update dup|up|patch — zmiana trafia do nowego snapshotu i wchodzi w życie po restarcie
+ * Wszystkie funkcje zwracają wynik komponentu: ["name","status","changed","reboot","detail"]
+ * (status: ok | dry | failed | skipped). Obsługa kodów zypper: 100–199 to informacje (m.in. 102 = restart),
+ * 103 = zypper zaktualizował samego siebie (krok jest powtarzany), 7 = zablokowany przez inny proces (czekamy).
+ * Programy uruchamiane są z LC_ALL=C (ustawia main), dzięki czemu komunikaty zypper są po angielsku.
+##
+
+func result() {
+    return ["name" => "system", "status" => "ok", "changed" => false, "reboot" => false, "detail" => ""];
+}
+
+func failed($res, $detail) {
+    $res["status"] = "failed";
+    $res["detail"] = $detail;
+    return $res;
+}
+
+##
+ * Wywołanie zypper (root, --non-interactive); gdy inny proces trzyma blokadę (kod 7), czeka i ponawia.
+##
+func call($args, $cfg) {
+    $max = intval($cfg["zypper"]["lock_retries"]);
+    $r = Suse.zypper($args, false);
+    $i = 0;
+    while ($r["status"] === 7 && $i < $max) {
+        $i++;
+        Report.warn("zypper jest zablokowany przez inny proces — czekam (" . $i . "/" . $max . ")");
+        System.sleep(15000);
+        $r = Suse.zypper($args, false);
+    }
+    return $r;
+}
+
+func describeFailure($what, $r) {
+    $msg = $what . ": kod wyjścia " . $r["status"];
+    $err = trim($r["stderr"]);
+    if ($err !== "") { $msg = $msg . ": " . $err; }
+    return $msg;
+}
+
+func refresh($cfg) {
+    $r = call(["refresh"], $cfg);
+    if (!Suse.isSuccess($r)) { throw new Exception(describeFailure("zypper refresh", $r)); }
+    return $r;
+}
+
+func unchanged($r) {
+    $t = $r["stdout"];
+    return contains($t, "Nothing to do") || contains($t, "No updates found");
+}
+
+##
+ * Kroki zypper dla trybu klasycznego.
+##
+func classicSteps($info, $cfg) {
+    $m = $cfg["zypper"]["mode"];
+    if ($m === "dup") { return ["dist-upgrade"]; }
+    if ($m === "patch") { return ["patch"]; }
+    if ($m === "update") { return ["update"]; }
+    if ($info["stream"] === "rolling") { return ["dist-upgrade"]; }
+    if ($info["stream"] === "fixed") { return ["patch", "update"]; }
+    return ["update"];
+}
+
+func stepArgs($cmd, $cfg, $dry) {
+    $args = [$cmd];
+    if ($cfg["zypper"]["auto_agree_licenses"]) { $args[] = "--auto-agree-with-licenses"; }
+    if ($cmd === "dist-upgrade" && $cfg["zypper"]["allow_vendor_change"]) { $args[] = "--allow-vendor-change"; }
+    if ($dry) { $args[] = "--dry-run"; }
+    return $args;
+}
+
+func runStep($cmd, $cfg, $dry) {
+    $args = stepArgs($cmd, $cfg, $dry);
+    $r = call($args, $cfg);
+    if ($r["status"] === 103) {
+        Report.info("zypper zaktualizował samego siebie — powtarzam krok " . $cmd);
+        $r = call($args, $cfg);
+    }
+    return $r;
+}
+
+func logOutput($r) {
+    Report.block($r["stdout"]);
+    if (trim($r["stderr"]) !== "") { Report.block($r["stderr"]); }
+    return null;
+}
+
+func updateClassic($info, $cfg, $dry) {
+    $res = result();
+    Report.step("System (klasyczny): odświeżanie repozytoriów");
+    try { refresh($cfg); }
+    catch (Exception $e) { return failed($res, $e->getMessage()); }
+
+    $changed = false;
+    foreach (classicSteps($info, $cfg) as $cmd) {
+        Report.step("System (klasyczny): zypper " . $cmd . ($dry ? " --dry-run" : ""));
+        $r = runStep($cmd, $cfg, $dry);
+        logOutput($r);
+        if (!Suse.isSuccess($r)) { return failed($res, describeFailure("zypper " . $cmd, $r)); }
+        if ($r["status"] === 107) { Report.warn("zypper " . $cmd . ": skrypt RPM zgłosił błąd (kod 107) — sprawdź dziennik"); }
+        if (!unchanged($r)) { $changed = true; }
+    }
+    $res["changed"] = $changed;
+    if ($dry) {
+        $res["status"] = "dry";
+        $res["detail"] = $changed ? "dostępne są aktualizacje" : "brak aktualizacji";
+        return $res;
+    }
+    $res["reboot"] = Suse.needsReboot();
+    if (!$res["reboot"]) {
+        $ps = Suse.zypper(["ps", "-s"], false);
+        if (Suse.isSuccess($ps) && contains($ps["stdout"], "|")) {
+            Report.info("Usługi używające starych bibliotek (warto zrestartować):");
+            Report.block($ps["stdout"]);
+        }
+    }
+    $res["detail"] = $changed ? ($res["reboot"] ? "zaktualizowano, wymagany restart" : "zaktualizowano") : "system aktualny";
+    return $res;
+}
+
+# ───────────────────────── immutable (transactional-update) ─────────────────────────
+
+func immutableCommand($info, $cfg) {
+    $m = $cfg["immutable"]["mode"];
+    if ($m !== "auto") { return $m; }
+    return $info["stream"] === "fixed" ? "up" : "dup";
+}
+
+##
+ * Czy ta wersja transactional-update zna --drop-if-no-change (porzuca snapshot, gdy nic się nie zmieniło).
+##
+func supportsDropIfNoChange() {
+    $h = Sh.run("transactional-update", ["--help"]);
+    return contains($h["stdout"] . $h["stderr"], "drop-if-no-change");
+}
+
+func updateImmutable($info, $cfg, $dry) {
+    $res = result();
+    $cmd = immutableCommand($info, $cfg);
+    if ($dry) {
+        # podgląd: `zypper ... --dry-run` niczego nie instaluje, więc działa także na root tylko do odczytu
+        Report.step("System (immutable): podgląd zmian (zypper " . $cmd . " --dry-run)");
+        try { refresh($cfg); }
+        catch (Exception $e) { return failed($res, $e->getMessage()); }
+        $zc = $cmd === "dup" ? "dist-upgrade" : $cmd;
+        $r = runStep($zc, $cfg, true);
+        logOutput($r);
+        if (!Suse.isSuccess($r)) { return failed($res, describeFailure("zypper " . $zc, $r)); }
+        $res["status"] = "dry";
+        $res["changed"] = !unchanged($r);
+        $res["detail"] = $res["changed"] ? "dostępne są aktualizacje (nowy snapshot po uruchomieniu)" : "brak aktualizacji";
+        return $res;
+    }
+
+    if ($cfg["immutable"]["cleanup"]) {
+        Report.step("System (immutable): sprzątanie starych snapshotów");
+        $c = Suse.exec("transactional-update", ["cleanup"], true, false);
+        if ($c["status"] !== 0) { Report.warn(describeFailure("transactional-update cleanup", $c)); }
+    }
+
+    $args = [];
+    if (supportsDropIfNoChange()) { $args[] = "--drop-if-no-change"; }
+    $args[] = $cmd;
+    Report.step("System (immutable): transactional-update " . join($args, " "));
+    $r = Suse.exec("transactional-update", $args, true, false);
+    Report.block($r["stdout"]);
+    if (trim($r["stderr"]) !== "") { Report.block($r["stderr"]); }
+    if ($r["status"] !== 0) { return failed($res, describeFailure("transactional-update " . $cmd, $r)); }
+
+    $res["reboot"] = Suse.needsReboot();
+    $res["changed"] = $res["reboot"];
+    $res["detail"] = $res["reboot"] ? "nowy snapshot gotowy — zmiany wejdą w życie po restarcie" : "brak zmian";
+    return $res;
+}
+
+func update($info, $cfg, $dry) {
+    if ($info["immutable"]) { return updateImmutable($info, $cfg, $dry); }
+    return updateClassic($info, $cfg, $dry);
+}
