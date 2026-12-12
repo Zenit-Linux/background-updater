@@ -1,0 +1,167 @@
+#!/usr/bin/env zsi
+##
+ * zenit-updater — aktualizator systemu Zenit Linux (Z#).
+ *
+ * Przy starcie systemu (usługa systemd zenit-updater.service) aktualizuje:
+ *   • openSUSE klasyczny  — zypper (dist-upgrade dla rolling, patch + update dla Leap/SLE)
+ *   • openSUSE immutable  — transactional-update (MicroOS / Aeon / Kalpa / Zenit immutable) → nowy snapshot, zmiany po restarcie
+ *   • Flatpak             — flatpak update (+ usunięcie nieużywanych środowisk)
+ *   • Snap                — snap refresh
+ *
+ * Użycie:  zenit-updater [opcje] [polecenie]
+ *   run      (domyślne) wykonaj aktualizacje
+ *   check    podgląd: co zostałoby zaktualizowane (nic nie instaluje)
+ *   status   wynik ostatniego uruchomienia
+ *   detect   rozpoznany system i dostępne komponenty
+ *   config   efektywna konfiguracja (TOML)
+ *
+ * Kody wyjścia: 0 ok · 1 błąd któregoś komponentu · 2 błędne użycie · 3 brak uprawnień root
+ *               75 brak sieci lub inna instancja już działa (systemd: SuccessExitStatus=75).
+##
+
+import Std.Os;
+import Std.Sh;
+import Std.Args;
+import Std.Json;
+import Std.Toml;
+import Workspace.Report;
+import Workspace.Config;
+import Workspace.Platform;
+import Workspace.Flatpak;
+import Workspace.Snap;
+import Workspace.State;
+import Workspace.Updater;
+
+func appVersion(): string { return "0.1.0"; }
+
+func cliSpec() {
+    return [
+        "name" => "zenit-updater",
+        "version" => appVersion(),
+        "summary" => "Aktualizator systemu Zenit Linux: openSUSE (klasyczny i immutable), Flatpak, Snap.\npolecenia: run (domyślne), check, status, detect, config",
+        "positional" => "[polecenie]",
+        "options" => [
+            ["long" => "dry-run", "short" => "n", "flag" => true, "help" => "tylko pokaż, co zostałoby zrobione (jak polecenie check)"],
+            ["long" => "boot", "flag" => true, "help" => "uruchomienie przy starcie systemu (odczekaj boot_delay sekund)"],
+            ["long" => "only", "value" => "SKŁADNIK", "multiple" => true, "help" => "tylko wskazane składniki: system, flatpak, snap"],
+            ["long" => "skip", "value" => "SKŁADNIK", "multiple" => true, "help" => "pomiń wskazane składniki"],
+            ["long" => "reboot", "value" => "TRYB", "help" => "polityka restartu: none, notify, auto (nadpisuje konfigurację)"],
+            ["long" => "config", "short" => "c", "value" => "PLIK", "help" => "plik konfiguracji (domyślnie /etc/zenit-updater/config.toml)"],
+            ["long" => "json", "flag" => true, "help" => "status/detect w formacie JSON"]
+        ]
+    ];
+}
+
+##
+ * Nazwy składników: "zypper" i "os" to aliasy "system". Nieznana nazwa => Exception.
+##
+func normalizeComponents($names) {
+    $out = [];
+    foreach ($names as $n) {
+        $x = lower($n);
+        if ($x === "zypper" || $x === "os") { $x = "system"; }
+        if (!in_array($x, ["system", "flatpak", "snap"])) {
+            throw new Exception("nieznany składnik: " . $n . " (dostępne: system, flatpak, snap)");
+        }
+        $out[] = $x;
+    }
+    return $out;
+}
+
+func cmdDetect($cfg, $json) {
+    $info = Platform.detect($cfg);
+    $info["zypper"] = Os.which("zypper") !== null;
+    $info["transactional_update"] = Os.which("transactional-update") !== null;
+    $info["flatpak"] = Flatpak.available();
+    $info["snap"] = Snap.available();
+    if ($json) {
+        echo Json.encodePretty($info);
+        return 0;
+    }
+    echo "System:      " . Platform.describe($info);
+    echo "Jądro:       " . $info["kernel"] . " (" . $info["arch"] . ")";
+    echo "Obsługiwany: " . ($info["supported"] ? "tak" : "nie");
+    echo "zypper:      " . ($info["zypper"] ? "tak" : "nie");
+    echo "t-update:    " . ($info["transactional_update"] ? "tak" : "nie");
+    echo "flatpak:     " . ($info["flatpak"] ? "tak" : "nie");
+    echo "snap:        " . ($info["snap"] ? "tak" : "nie");
+    return 0;
+}
+
+func cmdStatus($json) {
+    $rec = State.load();
+    if ($rec === null) {
+        echo "Brak zapisanego wyniku (aktualizator jeszcze nie działał).";
+        return 0;
+    }
+    if ($json) { echo Json.encodePretty($rec); } else { echo State.render($rec); }
+    return 0;
+}
+
+func cmdRun($cfg, $o, $boot) {
+    if (!Sh.isRoot()) {
+        eecho("zenit-updater: to polecenie wymaga uprawnień root (uruchom przez sudo)");
+        return 3;
+    }
+    Report.init($cfg["general"]["log_file"]);
+    if ($boot && !$o["dry"]) {
+        $d = intval($cfg["general"]["boot_delay"]);
+        if ($d > 0) {
+            Report.info("Start systemu — czekam " . $d . " s przed aktualizacją, aby nie spowalniać logowania.");
+            System.sleep($d * 1000);
+        }
+    }
+    try {
+        $out = Sh.withLock("/run/zenit-updater.lock", func() { return Updater.run($cfg, $o); });
+    } catch (Exception $e) {
+        if (starts_with($e->getMessage(), "blokada zajęta")) {
+            Report.warn("inna instancja aktualizatora już działa — kończę.");
+            return 75;
+        }
+        Report.error($e->getMessage());
+        return 1;
+    }
+    return $out["code"];
+}
+
+func main() {
+    # stabilne, angielskie komunikaty zypper/flatpak/snap (parsujemy "Nothing to do" itp.)
+    System.setEnv("LC_ALL", "C");
+    $spec = cliSpec();
+    try { $a = Args.parse($spec); }
+    catch (Exception $e) {
+        eecho("zenit-updater: " . $e->getMessage());
+        eecho(Args.usage($spec));
+        return 2;
+    }
+    if ($a["help"]) { echo Args.usage($spec); return 0; }
+    if ($a["version"]) { echo "zenit-updater " . appVersion(); return 0; }
+
+    $cmd = count($a["args"]) > 0 ? lower($a["args"][0]) : "run";
+    if (!in_array($cmd, ["run", "check", "status", "detect", "config"])) {
+        eecho("zenit-updater: nieznane polecenie: " . $cmd);
+        eecho(Args.usage($spec));
+        return 2;
+    }
+
+    $opts = $a["opts"];
+    $o = ["dry" => $opts["dry-run"] || $cmd === "check", "only" => [], "skip" => [], "reboot" => $opts["reboot"]];
+    try {
+        $o["only"] = normalizeComponents($opts["only"]);
+        $o["skip"] = normalizeComponents($opts["skip"]);
+        if ($o["reboot"] !== null && !in_array($o["reboot"], ["none", "notify", "auto"])) {
+            throw new Exception("--reboot: dozwolone wartości none, notify, auto");
+        }
+        $cfg = Config.load($opts["config"]);
+    } catch (Exception $e) {
+        eecho("zenit-updater: " . $e->getMessage());
+        return 2;
+    }
+
+    if ($cmd === "status") { return cmdStatus($opts["json"]); }
+    if ($cmd === "detect") { return cmdDetect($cfg, $opts["json"]); }
+    if ($cmd === "config") { echo Toml.encode($cfg); return 0; }
+    return cmdRun($cfg, $o, $opts["boot"]);
+}
+
+Os.exit(main());
