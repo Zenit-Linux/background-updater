@@ -1,0 +1,62 @@
+namespace Report;
+
+import Std.Os;
+import Std.Sh;
+import Std.Time;
+
+##
+ * Report — komunikaty aktualizatora.
+ * Na stdout/stderr (czyli do journala, gdy działa jako usługa systemd) oraz do pliku dziennika
+ * (ścieżka w zmiennej środowiskowej ZU_LOG_FILE, ustawianej przez init()).
+ *   init($plik)          ustaw plik dziennika (null/"" wyłącza zapis do pliku)
+ *   info/warn/error/step pojedynczy komunikat
+ *   block($tekst)        wyjście polecenia (wcięte; na konsoli tylko ogon, w pliku całość)
+##
+
+func logFile() {
+    $f = System.env("ZU_LOG_FILE");
+    return ($f === null || $f === "") ? null : $f;
+}
+
+func init($file) {
+    if ($file === null || $file === "") {
+        System.unsetEnv("ZU_LOG_FILE");
+        return null;
+    }
+    try { Sh.mkdirp(Sh.dirname($file)); } catch (Exception $e) { }
+    System.setEnv("ZU_LOG_FILE", $file);
+    return null;
+}
+
+func stamp() { return Time.toIso(Time.local()); }
+
+func emit($level, $msg) {
+    $f = logFile();
+    if ($f !== null) {
+        try { File.append($f, stamp() . " " . pad_right(upper($level), 5) . " " . $msg . "\n"); } catch (Exception $e) { }
+    }
+    return null;
+}
+
+func info($msg) { echo "[info] " . $msg; emit("info", $msg); return null; }
+func step($msg) { echo "==> " . $msg; emit("step", $msg); return null; }
+func warn($msg) { eecho("[warn] " . $msg); emit("warn", $msg); return null; }
+func error($msg) { eecho("[błąd] " . $msg); emit("error", $msg); return null; }
+
+##
+ * Wyjście polecenia. Do pliku trafia całość, na konsolę (journal) ostatnie $max linii.
+##
+func block($text, $max = 200) {
+    $lines = Sh.textLines($text);
+    $n = count($lines);
+    $from = 0;
+    if ($n > $max) {
+        $from = $n - $max;
+        echo "    | ... (pominięto " . $from . " wcześniejszych linii; pełny zapis w pliku dziennika)";
+    }
+    for ($i = 0; $i < $n; $i++) {
+        if ($i >= $from) { echo "    | " . $lines[$i]; }
+        emit("out", $lines[$i]);
+    }
+    return null;
+}
