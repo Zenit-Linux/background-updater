@@ -1,0 +1,111 @@
+namespace Flatpak;
+
+import Std.Sh;
+import Std.Os;
+import Workspace.Report;
+
+##
+ * Flatpak — aktualizacja aplikacji i środowisk uruchomieniowych.
+ * Domyślnie instalacja systemowa (--system); opcjonalnie ([flatpak] user_installs = true) także instalacje
+ * użytkowników (uid 1000–59999 z ~/.local/share/flatpak), uruchamiane przez runuser.
+ * Działa tak samo na klasycznym i immutable openSUSE (dane Flatpaka leżą w /var).
+##
+
+func available() { return Os.which("flatpak") !== null; }
+
+func result($status, $detail, $changed = false) {
+    return ["name" => "flatpak", "status" => $status, "changed" => $changed, "reboot" => false, "detail" => $detail];
+}
+
+##
+ * Oczekujące aktualizacje danego zakresu (["--system"] albo ["--user"]) jako lista linii; null = nie udało się sprawdzić.
+##
+func pending($scope) {
+    $args = ["remote-ls", "--updates"];
+    foreach ($scope as $a) { $args[] = $a; }
+    $args[] = "--columns=application,origin";
+    $r = Sh.run("flatpak", $args);
+    if ($r["status"] !== 0) { return null; }
+    $out = [];
+    foreach (Sh.textLines($r["stdout"]) as $l) {
+        if (trim($l) !== "") { $out[] = $l; }
+    }
+    return $out;
+}
+
+func systemUpdate($cfg, $dry) {
+    $pend = pending(["--system"]);
+    $n = $pend === null ? -1 : count($pend);
+    if ($dry) {
+        if ($n < 0) { return result("dry", "nie udało się sprawdzić aktualizacji"); }
+        foreach ($pend as $l) { Report.info("flatpak: " . $l); }
+        return result("dry", $n . " aktualizacji", $n > 0);
+    }
+    $changed = false;
+    if ($n === 0) {
+        Report.info("Flatpak (system): brak aktualizacji");
+    } else {
+        Report.step("Flatpak (system): flatpak update");
+        $r = Sh.run("flatpak", ["update", "--system", "--noninteractive", "-y"]);
+        Report.block($r["stdout"]);
+        if (trim($r["stderr"]) !== "") { Report.block($r["stderr"]); }
+        if ($r["status"] !== 0) { return result("failed", "flatpak update: kod wyjścia " . $r["status"]); }
+        $changed = true;
+    }
+    if ($cfg["flatpak"]["remove_unused"]) {
+        $u = Sh.run("flatpak", ["uninstall", "--system", "--unused", "--noninteractive", "-y"]);
+        Report.block($u["stdout"]);
+        if ($u["status"] !== 0) { Report.warn("flatpak uninstall --unused: kod wyjścia " . $u["status"]); }
+    }
+    return result("ok", $changed ? ($n > 0 ? $n . " zaktualizowano" : "zaktualizowano") : "aplikacje aktualne", $changed);
+}
+
+##
+ * Użytkownicy z własnymi instalacjami Flatpaka: lista ["name","home"].
+##
+func humanUsers() {
+    $res = [];
+    $r = Sh.run("getent", ["passwd"]);
+    if ($r["status"] !== 0) { return $res; }
+    foreach (Sh.textLines($r["stdout"]) as $l) {
+        $p = split($l, ":");
+        if (count($p) < 7) { continue; }
+        $uid = intval($p[2]);
+        if ($uid < 1000 || $uid >= 60000) { continue; }
+        if (ends_with($p[6], "nologin") || ends_with($p[6], "false")) { continue; }
+        if (!Sh.isDir($p[5] . "/.local/share/flatpak")) { continue; }
+        $res[] = ["name" => $p[0], "home" => $p[5]];
+    }
+    return $res;
+}
+
+func userUpdate($u, $dry) {
+    $base = ["-u", $u["name"], "--", "env", "HOME=" . $u["home"], "flatpak"];
+    if ($dry) {
+        $args = $base;
+        foreach (["remote-ls", "--updates", "--user", "--columns=application"] as $a) { $args[] = $a; }
+        $r = Sh.run("runuser", $args);
+        $n = 0;
+        if ($r["status"] === 0) {
+            foreach (Sh.textLines($r["stdout"]) as $l) { if (trim($l) !== "") { $n++; } }
+        }
+        Report.info("flatpak (" . $u["name"] . "): " . $n . " aktualizacji");
+        return null;
+    }
+    Report.step("Flatpak (użytkownik " . $u["name"] . "): flatpak update");
+    $args = $base;
+    foreach (["update", "--user", "--noninteractive", "-y"] as $a) { $args[] = $a; }
+    $r = Sh.run("runuser", $args);
+    Report.block($r["stdout"]);
+    if ($r["status"] !== 0) { Report.warn("flatpak update dla " . $u["name"] . ": kod wyjścia " . $r["status"]); }
+    return null;
+}
+
+func update($cfg, $dry) {
+    if (!available()) { return result("skipped", "flatpak nie jest zainstalowany"); }
+    $res = systemUpdate($cfg, $dry);
+    if ($cfg["flatpak"]["user_installs"]) {
+        foreach (humanUsers() as $u) { userUpdate($u, $dry); }
+    }
+    return $res;
+}
