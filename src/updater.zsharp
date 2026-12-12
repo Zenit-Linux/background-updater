@@ -1,0 +1,153 @@
+namespace Updater;
+
+import Std.Os;
+import Std.Sh;
+import Std.Net;
+import Std.Time;
+import Workspace.Report;
+import Workspace.Platform;
+import Workspace.Zypper;
+import Workspace.Flatpak;
+import Workspace.Snap;
+import Workspace.State;
+
+##
+ * Updater — orkiestrator: czeka na sieć, rozpoznaje system, aktualizuje kolejno
+ *   system (openSUSE: zypper albo transactional-update) → flatpak → snap,
+ * zapisuje wynik i stosuje politykę restartu.
+ * Błąd jednego komponentu nie przerywa pozostałych.
+ * $opts: ["dry" => bool, "only" => [nazwy], "skip" => [nazwy], "reboot" => null|"none"|"notify"|"auto"].
+ * Wynik run(): ["code" => int, "results" => [...], "reboot" => bool].
+##
+
+func wanted($name, $opts) {
+    if (count($opts["only"]) > 0 && !in_array($name, $opts["only"])) { return false; }
+    if (in_array($name, $opts["skip"])) { return false; }
+    return true;
+}
+
+func skipped($name, $detail) {
+    return ["name" => $name, "status" => "skipped", "changed" => false, "reboot" => false, "detail" => $detail];
+}
+
+func crashed($name, $e) {
+    Report.error($name . ": " . $e->getMessage());
+    return ["name" => $name, "status" => "failed", "changed" => false, "reboot" => false, "detail" => $e->getMessage()];
+}
+
+# ───────────────────────── sieć ─────────────────────────
+
+func online($cfg) {
+    foreach ($cfg["general"]["network_hosts"] as $h) {
+        try {
+            $s = Net.connect($h, 443, 4000);
+            Net.close($s);
+            return true;
+        } catch (Exception $e) { }
+    }
+    return false;
+}
+
+##
+ * Czeka do `network_timeout` sekund aż pojawi się połączenie z którymś z `network_hosts` (port 443).
+##
+func waitNetwork($cfg) {
+    $limit = intval($cfg["general"]["network_timeout"]);
+    $t0 = Time.nowSeconds();
+    while (true) {
+        if (online($cfg)) { return true; }
+        if (Time.nowSeconds() - $t0 >= $limit) { return false; }
+        System.sleep(5000);
+    }
+    return false;
+}
+
+# ───────────────────────── restart ─────────────────────────
+
+func handleReboot($cfg, $opts) {
+    $policy = $opts["reboot"] !== null ? $opts["reboot"] : $cfg["general"]["reboot"];
+    $msg = "Zenit Updater: aktualizacja zakończona — wymagany restart systemu.";
+    if ($policy === "none") {
+        Report.info("Wymagany restart systemu (polityka: none — nic nie robię).");
+        return null;
+    }
+    try {
+        Sh.mkdirp("/run/zenit-updater");
+        Sh.write("/run/zenit-updater/reboot-required", Time.toIso(Time.local()) . "\n");
+    } catch (Exception $e) { }
+    if ($policy === "notify") {
+        Report.warn("Wymagany restart systemu, aby zastosować aktualizacje.");
+        if (Os.which("wall") !== null) { Sh.run("wall", [$msg]); }
+        return null;
+    }
+    $min = intval($cfg["general"]["reboot_delay_minutes"]);
+    if ($min < 1) { $min = 1; }
+    Report.warn("Restart systemu za " . $min . " min (polityka: auto). Anuluj: shutdown -c");
+    $r = Sh.run("shutdown", ["-r", "+" . $min, $msg]);
+    if ($r["status"] !== 0) { Report.error("shutdown: kod wyjścia " . $r["status"] . ": " . trim($r["stderr"])); }
+    return null;
+}
+
+# ───────────────────────── przebieg ─────────────────────────
+
+func run($cfg, $opts) {
+    $dry = $opts["dry"];
+    $started = Time.toIso(Time.local());
+    $info = Platform.detect($cfg);
+    Report.info("System: " . Platform.describe($info));
+    if ($dry) { Report.info("Tryb podglądu (dry-run) — nic nie zostanie zainstalowane."); }
+
+    if (!waitNetwork($cfg)) {
+        Report.error("Brak połączenia z siecią po " . $cfg["general"]["network_timeout"] . " s — pomijam aktualizację.");
+        return ["code" => 75, "results" => [], "reboot" => false];
+    }
+
+    $results = [];
+
+    if (!wanted("system", $opts) || !$cfg["system"]["enabled"]) {
+        $results[] = skipped("system", "wyłączone");
+    } else if (!$info["supported"]) {
+        $results[] = skipped("system", "to nie jest openSUSE (brak zypper/transactional-update) — ustaw [system] mode, aby wymusić");
+    } else {
+        try { $results[] = Zypper.update($info, $cfg, $dry); }
+        catch (Exception $e) { $results[] = crashed("system", $e); }
+    }
+
+    if (!wanted("flatpak", $opts) || !$cfg["flatpak"]["enabled"]) {
+        $results[] = skipped("flatpak", "wyłączone");
+    } else {
+        try { $results[] = Flatpak.update($cfg, $dry); }
+        catch (Exception $e) { $results[] = crashed("flatpak", $e); }
+    }
+
+    if (!wanted("snap", $opts) || !$cfg["snap"]["enabled"]) {
+        $results[] = skipped("snap", "wyłączone");
+    } else {
+        try { $results[] = Snap.update($cfg, $dry); }
+        catch (Exception $e) { $results[] = crashed("snap", $e); }
+    }
+
+    $failed = 0;
+    $reboot = false;
+    Report.step("Podsumowanie");
+    foreach ($results as $r) {
+        Report.info(pad_right($r["name"], 8) . " " . pad_right($r["status"], 8) . " " . $r["detail"]);
+        if ($r["status"] === "failed") { $failed++; }
+        if ($r["reboot"]) { $reboot = true; }
+    }
+    $code = $failed > 0 ? 1 : 0;
+
+    if (!$dry) {
+        $rec = [
+            "started" => $started,
+            "finished" => Time.toIso(Time.local()),
+            "system" => Platform.describe($info),
+            "exit" => $code,
+            "reboot" => $reboot,
+            "results" => $results
+        ];
+        try { State.save($rec); } catch (Exception $e) { Report.warn("nie udało się zapisać stanu: " . $e->getMessage()); }
+        if ($reboot) { handleReboot($cfg, $opts); }
+    }
+    return ["code" => $code, "results" => $results, "reboot" => $reboot];
+}
