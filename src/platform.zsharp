@@ -1,0 +1,91 @@
+namespace Platform;
+
+import Std.Suse;
+import Std.Sh;
+import Std.Os;
+
+##
+ * Platform — rozpoznanie systemu (Zenit Linux na bazie openSUSE).
+ *   stream()    "rolling" (Tumbleweed, Slowroll, MicroOS, Aeon, Kalpa) | "fixed" (Leap, SLE, Leap Micro) | "unknown"
+ *   immutable   true dla systemów z niezmiennym rootem (transactional-update)
+ * Rozpoznanie opiera się na /etc/os-release (ID, ID_LIKE, VARIANT_ID), więc działa też dla ID = "zenit"
+ * z ID_LIKE = "opensuse-tumbleweed suse opensuse". Wynik można wymusić w konfiguracji ([system] mode).
+##
+
+##
+ * Czy / jest zamontowany tylko do odczytu (/proc/mounts, ostatni wpis dla "/").
+##
+func rootReadOnly() {
+    if (!Sh.isFile("/proc/mounts")) { return false; }
+    $ro = false;
+    foreach (Sh.linesOf("/proc/mounts") as $l) {
+        $f = Sh.fields($l);
+        if (count($f) >= 4 && $f[1] === "/") { $ro = in_array("ro", split($f[3], ",")); }
+    }
+    return $ro;
+}
+
+##
+ * Awaryjne rozpoznanie po adresach włączonych repozytoriów zypper.
+##
+func repoHint() {
+    try {
+        foreach (Suse.repos() as $r) {
+            if (!$r["enabled"]) { continue; }
+            $u = lower($r["url"]);
+            if (contains($u, "tumbleweed")) { return "rolling"; }
+            if (contains($u, "/leap/") || contains($u, "leap-")) { return "fixed"; }
+        }
+    } catch (Exception $e) { }
+    return "unknown";
+}
+
+func stream() {
+    $id = lower(Suse.id());
+    $all = $id . " " . lower(Suse.field("ID_LIKE")) . " " . lower(Suse.field("VARIANT_ID"));
+    if (contains($all, "leap-micro") || contains($all, "sle-micro") || contains($all, "sl-micro")) { return "fixed"; }
+    if (contains($all, "tumbleweed") || contains($all, "slowroll") || contains($all, "microos") || contains($all, "aeon") || contains($all, "kalpa")) { return "rolling"; }
+    if (contains($all, "leap") || $id === "sles" || $id === "sled" || starts_with($id, "sle")) { return "fixed"; }
+    return repoHint();
+}
+
+func isImmutable($cfg) {
+    $m = $cfg["system"]["mode"];
+    if ($m === "immutable") { return true; }
+    if ($m === "classic") { return false; }
+    if (Suse.isTransactional()) { return true; }
+    if (Os.which("transactional-update") === null) { return false; }
+    if (contains(lower(Suse.field("VARIANT_ID")), "immutable")) { return true; }
+    return rootReadOnly();
+}
+
+func hasPackageManager() {
+    return Os.which("zypper") !== null || Os.which("transactional-update") !== null;
+}
+
+##
+ * Opis systemu: ["id","pretty","version","suse","immutable","stream","arch","kernel","supported"].
+##
+func detect($cfg) {
+    $arch = "";
+    $kernel = "";
+    try { $arch = Suse.arch(); $kernel = Suse.kernel(); } catch (Exception $e) { }
+    $suse = Suse.isSuse();
+    return [
+        "id" => Suse.id(),
+        "pretty" => Suse.pretty(),
+        "version" => Suse.version(),
+        "suse" => $suse,
+        "immutable" => isImmutable($cfg),
+        "stream" => stream(),
+        "arch" => $arch,
+        "kernel" => $kernel,
+        "supported" => ($suse || $cfg["system"]["mode"] !== "auto") && hasPackageManager()
+    ];
+}
+
+func describe($info) {
+    $name = $info["pretty"] !== "" ? $info["pretty"] : $info["id"];
+    $kind = $info["immutable"] ? "immutable (transactional-update)" : "klasyczny (zypper)";
+    return $name . " — " . $kind . ", wydanie: " . $info["stream"];
+}
